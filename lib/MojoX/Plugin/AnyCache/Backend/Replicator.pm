@@ -20,6 +20,7 @@ sub get_nodes {
 		for my $node (@{$self->config->{nodes}}) {
 			eval {
 		      eval "require $node->{backend};";
+		      warn("Require failed: $@") if $self->config->{debug} && $@;
 		      my $backend = "$node->{backend}"->new;
 		      $backend->config($node);
 		      $self->support_sync(0) if !$backend->support_sync;
@@ -34,8 +35,25 @@ sub get_nodes {
 	return @{$self->{nodes}};
 }
 
+# 2026-12-31 Joy Ziteng https://github.com/companieshouse/MojoX-Plugin-AnyCache
+# Issue #13: the asynchronous paths below used Mojo::IOLoop->delay, which was
+# removed in Mojolicious 7.0 (2016) — on a current Mojolicious every async
+# write died with "Can't locate object method "delay" via package
+# "Mojo::IOLoop"". A counter barrier replaces it without pulling in
+# Mojo::Promise, and keeps the documented behaviour: the callback runs once,
+# after every node has answered.
+sub _wait_for_all {
+	my ($self, $count, $cb) = @_;
+	my $remaining = $count;
+	return sub {
+		return if --$remaining > 0;
+		$cb->() if $cb;
+	};
+}
+
 sub get {
-	my ($self, $key, $cb) = @_;
+	my $cb = ref($_[-1]) eq 'CODE' ? pop : undef;
+	my ($self, $key) = @_;
 	my $node = $self->{nodes}->[rand @{$self->{nodes}}];
 	if(my $serialiser = $node->get_serialiser) {
 		return $node->get($key, sub {
@@ -48,12 +66,53 @@ sub get {
 }
 
 sub set {
-	my ($self, $key, $value, $cb) = @_;
+	my $cb = ref($_[-1]) eq 'CODE' ? pop : undef;
+	my ($self, $key, $value, $ttl) = @_;
 	if($cb) {
-		my $delay = Mojo::IOLoop->delay($cb);
-		return $_->set($key, ($_->get_serialiser ? $_->get_serialiser->serialise($value) : $value), $delay->begin) for @{$self->{nodes}};
+		my $begin = $self->_wait_for_all(scalar @{$self->{nodes}}, $cb);
+		$_->set($key, ($_->get_serialiser ? $_->get_serialiser->serialise($value) : $value), $ttl, $begin) for @{$self->{nodes}};
+		return;
 	}
-	$_->set($key, ($_->get_serialiser ? $_->get_serialiser->serialise($value) : $value)) for @{$self->{nodes}};
+	$_->set($key, ($_->get_serialiser ? $_->get_serialiser->serialise($value) : $value), $ttl) for @{$self->{nodes}};
+}
+
+sub ttl {
+	my $cb = ref($_[-1]) eq 'CODE' ? pop : undef;
+	my ($self, $key) = @_;
+	$self->{nodes}->[rand @{$self->{nodes}}]->ttl($key, $cb)
+}
+
+sub incr {
+	my $cb = ref($_[-1]) eq 'CODE' ? pop : undef;
+	my ($self, $key, $amount) = @_;
+	if($cb) {
+		my $begin = $self->_wait_for_all(scalar @{$self->{nodes}}, $cb);
+		$_->incr($key, $amount, $begin) for @{$self->{nodes}};
+		return;
+	}
+	$_->incr($key, $amount) for @{$self->{nodes}};
+}
+
+sub decr {
+	my $cb = ref($_[-1]) eq 'CODE' ? pop : undef;
+	my ($self, $key, $amount) = @_;
+	if($cb) {
+		my $begin = $self->_wait_for_all(scalar @{$self->{nodes}}, $cb);
+		$_->decr($key, $amount, $begin) for @{$self->{nodes}};
+		return;
+	}
+	$_->decr($key, $amount) for @{$self->{nodes}};
+}
+
+sub del {
+	my $cb = ref($_[-1]) eq 'CODE' ? pop : undef;
+	my ($self, $key) = @_;
+	if($cb) {
+		my $begin = $self->_wait_for_all(scalar @{$self->{nodes}}, $cb);
+		$_->del($key, $begin) for @{$self->{nodes}};
+		return;
+	}
+	$_->del($key) for @{$self->{nodes}};
 }
 
 1;
